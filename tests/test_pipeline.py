@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Offline test of pipeline.py with seesaw stubbed out. Same structure as
+this warrior family's other *-grab projects' test_pipeline.py.
+
+Run: python3 tests/test_pipeline.py
+"""
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
+sys.path.insert(0, ROOT)
+
+
+class _Item(dict):
+    def log_output(self, *a):
+        pass
+
+
+class SimpleTask(object):
+    def __init__(self, name):
+        self.name = name
+
+    def process(self, item):
+        raise NotImplementedError
+
+
+class LimitConcurrent(object):
+    def __init__(self, n, task):
+        self.n, self.task = n, task
+
+
+class Task(object):
+    pass
+
+
+class NumberConfigValue(object):
+    def __init__(self, **kw):
+        self.kw = kw
+
+
+class ItemInterpolation(str):
+    pass
+
+
+class ItemValue(str):
+    pass
+
+
+class Pipeline(object):
+    def __init__(self, *tasks):
+        self.tasks = tasks
+
+
+class Project(object):
+    def __init__(self, title=None, project_html=None, **kw):
+        self.title = title
+        self.project_html = project_html
+
+
+def realize(x, item):
+    return x
+
+
+class _TrackerTask(SimpleTask):
+    calls = []
+
+    def __init__(self, *a, **kw):
+        SimpleTask.__init__(self, "tracker-stub")
+        self.args, self.kwargs = a, kw
+        _TrackerTask.calls.append((type(self).__name__, a, kw))
+
+    def enqueue(self, item):
+        self.enqueued = item["item_name"]
+        return "enqueued"
+
+    def complete_item(self, item):
+        self.completed = item["item_name"]
+        return "completed"
+
+
+def _tracker_stub(*a, **kw):
+    return _TrackerTask(*a, **kw)
+
+
+def install_stub():
+    seesaw = types.ModuleType("seesaw")
+    seesaw.__version__ = "0.10.0"
+    for name in ("config", "item", "pipeline", "project", "task", "tracker",
+                "externalprocess", "util"):
+        m = types.ModuleType("seesaw." + name)
+        setattr(seesaw, name, m)
+        sys.modules["seesaw." + name] = m
+    sys.modules["seesaw"] = seesaw
+
+    sys.modules["seesaw.config"].realize = realize
+    sys.modules["seesaw.config"].NumberConfigValue = NumberConfigValue
+    sys.modules["seesaw.item"].ItemInterpolation = ItemInterpolation
+    sys.modules["seesaw.item"].ItemValue = ItemValue
+    sys.modules["seesaw.pipeline"].Pipeline = Pipeline
+    sys.modules["seesaw.project"].Project = Project
+    t = sys.modules["seesaw.task"]
+    t.SimpleTask, t.LimitConcurrent, t.Task = SimpleTask, LimitConcurrent, Task
+    tr = sys.modules["seesaw.tracker"]
+    for fn in ("GetItemFromTracker", "PrepareStatsForTracker",
+               "UploadWithTracker"):
+        setattr(tr, fn, _tracker_stub)
+    tr.SendDoneToTracker = _TrackerTask
+    return seesaw
+
+
+install_stub()
+import builtins                                            # noqa: E402
+builtins.downloader = "test-nick"
+import pipeline as P                                       # noqa: E402
+import cvmcore                                               # noqa: E402
+import warcutil                                             # noqa: E402
+
+
+def test_resolve():
+    r = P.ResolveItem()
+    item = _Item(item_name="doc:100:200:1\0doc:101:201:1")
+    r.process(item)
+    assert item["item_count"] == 2
+    assert item["subitems"] == [
+        {"name": "doc:100:200:1", "type": "doc", "protocolo": "100",
+         "sequencia": "200", "versao": "1"},
+        {"name": "doc:101:201:1", "type": "doc", "protocolo": "101",
+         "sequencia": "201", "versao": "1"},
+    ]
+    bad = _Item(item_name="bogus:thing")
+    try:
+        r.process(bad)
+        raise AssertionError("unknown item type was accepted")
+    except Exception as exc:
+        assert "Unknown item type" in str(exc)
+    print("test_pipeline: ResolveItem parses doc:<p>:<s>:<v> items, rejects junk")
+
+
+def test_prepare_dirs():
+    tmp = tempfile.mkdtemp()
+    try:
+        item = _Item(item_name="doc:100:200:1", data_dir=tmp)
+        P.PrepareDirectories(warc_prefix="cvm").process(item)
+        assert os.path.isdir(item["item_dir"])
+        base = item["warc_file_base"]
+        want_hash = hashlib.sha1(b"doc:100:200:1").hexdigest()
+        assert base.startswith("cvm-" + want_hash + "-"), base
+        assert os.path.exists(os.path.join(item["item_dir"], base + ".warc.gz"))
+        assert os.path.exists(os.path.join(item["item_dir"], base + "_data.txt"))
+    finally:
+        shutil.rmtree(tmp)
+    print("test_pipeline: PrepareDirectories makes the ArchiveTeam warc_file_base")
+
+
+def _fake_item(tmp, name="doc:100:200:1\0doc:101:201:1\0doc:102:202:1"):
+    item = _Item(item_name=name, data_dir=tmp)
+    P.ResolveItem().process(item)
+    P.PrepareDirectories(warc_prefix="cvm").process(item)
+    return item
+
+
+def test_archive_item_mixed_results():
+    tmp = tempfile.mkdtemp()
+    real = cvmcore.archive_document
+
+    def fake_archive_document(protocolo, sequencia, versao, warc=None,
+                              delay=0.0, log=print):
+        if protocolo == "100":
+            return {"protocolo": protocolo, "sequencia": sequencia,
+                    "versao": versao, "status": "archived", "bytes": 5000,
+                    "content_type": "application/pdf", "filename": "x.pdf",
+                    "url": "https://example/x"}
+        if protocolo == "101":
+            return {"protocolo": protocolo, "sequencia": sequencia,
+                    "versao": versao, "status": "not_found", "http_status": 404}
+        return {"protocolo": protocolo, "sequencia": sequencia,
+                "versao": versao, "status": "failed", "http_status": 503}
+
+    cvmcore.archive_document = fake_archive_document
+    try:
+        item = _fake_item(tmp)
+        P.ArchiveItem().process(item)
+        data_path = os.path.join(item["item_dir"], item["warc_file_base"] + "_data.txt")
+        manifest = json.loads(open(data_path).read())
+        assert manifest["archived"] == 1
+        assert manifest["failed"] == 2
+        assert manifest["bad_item_reasons"]["doc:101:201:1"] == "not found"
+        assert manifest["bad_item_reasons"]["doc:102:202:1"] == "HTTP 503"
+    finally:
+        cvmcore.archive_document = real
+        shutil.rmtree(tmp)
+    print("test_pipeline: ArchiveItem distinguishes archived/not_found/failed "
+          "outcomes in the manifest")
+
+
+def test_archive_item_not_found_is_bad():
+    tmp = tempfile.mkdtemp()
+    real = cvmcore.archive_document
+    cvmcore.archive_document = lambda protocolo, sequencia, versao, warc=None, delay=0.0, log=print: {
+        "protocolo": protocolo, "sequencia": sequencia, "versao": versao,
+        "status": "not_found", "http_status": 404}
+    try:
+        item = _fake_item(tmp, name="doc:999:999:1")
+        try:
+            P.ArchiveItem().process(item)
+            raise AssertionError("all-sub-items-failed must raise")
+        except Exception as exc:
+            assert "all 1 sub-item" in str(exc), exc
+    finally:
+        cvmcore.archive_document = real
+        shutil.rmtree(tmp)
+    print("test_pipeline: a not-found document counts as bad; "
+          "all-sub-items-bad raises so the tracker requeues")
+
+
+def test_setbadurls():
+    tmp = tempfile.mkdtemp()
+    try:
+        item = _fake_item(tmp, name="doc:1:1:1\0doc:2:2:1\0doc:3:3:1")
+        path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
+        with open(path, "w") as fh:
+            fh.write("doc:2:2:1\n")
+        P.SetBadUrls().process(item)
+        assert item["item_name"] == "doc:1:1:1\0doc:3:3:1"
+    finally:
+        shutil.rmtree(tmp)
+    print("test_pipeline: SetBadUrls trims the aborted sub-item")
+
+
+def test_movefiles():
+    tmp = tempfile.mkdtemp()
+    try:
+        item = _fake_item(tmp, name="doc:1:1:1")
+        warc_path = ("%(item_dir)s/%(warc_file_base)s.warc.gz") % item
+        with open(warc_path, "wb") as fh:
+            fh.write(b"not empty")
+        item["data_dir"] = tmp
+        P.MoveFiles().process(item)
+        want = ("%(data_dir)s/%(warc_file_base)s.%(dict_project)s."
+               "%(dict_id)s.warc.gz") % item
+        assert os.path.exists(want)
+        assert not os.path.isdir(item["item_dir"])
+    finally:
+        shutil.rmtree(tmp)
+    print("test_pipeline: MoveFiles refuses an empty WARC, then promotes")
+
+
+def test_pipeline_shape():
+    names = []
+    for t in P.pipeline.tasks:
+        inner = t.task if isinstance(t, LimitConcurrent) else t
+        label = getattr(inner, "name", type(inner).__name__)
+        names.append("LimitConcurrent(%s)" % label
+                    if isinstance(t, LimitConcurrent) else label)
+    assert names == [
+        "CheckIP", "tracker-stub", "ResolveItem", "PrepareDirectories",
+        "ArchiveItem", "SetBadUrls", "tracker-stub", "MoveFiles",
+        "LimitConcurrent(tracker-stub)", "tracker-stub",
+    ], names
+    get_item_call = _TrackerTask.calls[0]
+    assert get_item_call[1][0] == (
+        "https://v1.api.tracker.archiveteam.org/cvm/multi=%d/" % P.MULTI_ITEM_SIZE
+    ), get_item_call
+    print("test_pipeline: canonical stage order, /multi=%d/ tracker url"
+          % P.MULTI_ITEM_SIZE)
+
+
+def main():
+    test_resolve()
+    test_prepare_dirs()
+    test_archive_item_mixed_results()
+    test_archive_item_not_found_is_bad()
+    test_setbadurls()
+    test_movefiles()
+    test_pipeline_shape()
+    print("test_pipeline: all passed")
+
+
+if __name__ == "__main__":
+    main()

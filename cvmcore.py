@@ -1,0 +1,143 @@
+"""cvmcore.py - archive one disclosure document from Brazil's CVM
+(Comissao de Valores Mobiliarios, the securities regulator) IPE system.
+
+Publicly listed Brazilian companies are legally required to file disclosure
+documents (fatos relevantes, comunicados ao mercado, atas de assembleia,
+and more) with CVM. These are served through the RAD/ENET system at
+`rad.cvm.gov.br`. The normal viewer page
+(`ENET/frmExibirArquivoIPEExterno.aspx?NumeroProtocoloEntrega=<id>`) renders
+the real document via client-side JavaScript (a `buscarPDF(dataValue,
+token, ...)` call that POSTs and base64-decodes the response) -- nothing a
+plain, non-JS crawler like ArchiveBot's wget-lua can ever follow, and the
+document is never linked as a plain `<a href>` anywhere in that page's
+static HTML.
+
+But CVM's own download endpoint behind that JS call is reachable directly:
+
+    https://www.rad.cvm.gov.br/ENET/frmDownloadDocumento.aspx
+        ?Tela=ext&descTipo=IPE&CodigoInstituicao=1
+        &numProtocolo=<protocolo>&numSequencia=<sequencia>&numVersao=<versao>
+
+Confirmed live: a plain, unauthenticated GET on this URL returns the real
+file (PDF or other format) with `Access-Control-Allow-Origin: *` -- no
+Referer, no cookie, no token needed at all (simpler than this warrior
+family's kci-grab, which at least needed a Referer header).
+
+The one piece that could not be derived from the viewer page is
+`numSequencia` -- but CVM's OWN Portal de Dados Abertos
+(dados.cvm.gov.br) already publishes it, pre-computed, as part of the
+`Link_Download` column of its yearly "CIA_ABERTA/DOC/IPE" open dataset
+(confirmed live, a real CSV row's `Link_Download` value is exactly this
+URL template with real numbers filled in) -- see cvm_items.py, the
+companion seeder, which parses that dataset directly rather than
+reverse-engineering anything. This project's job is just to fetch the
+URLs that dataset already names; no bypass of anything is needed anywhere
+in this chain.
+"""
+from __future__ import annotations
+
+import re
+import time
+import urllib.error
+import urllib.request
+
+DOWNLOAD_URL_FMT = (
+    "https://www.rad.cvm.gov.br/ENET/frmDownloadDocumento.aspx"
+    "?Tela=ext&descTipo=IPE&CodigoInstituicao=1"
+    "&numProtocolo=%s&numSequencia=%s&numVersao=%s"
+)
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36 cvm-grab/0.1")
+LINK_RE = re.compile(
+    r"numProtocolo=(\d+)&numSequencia=(\d+)&numVersao=(\d+)")
+
+
+def parse_link_download(url):
+    """Pull (protocolo, sequencia, versao) out of a real `Link_Download`
+    value from CVM's own open dataset. Returns None if the URL doesn't
+    match the expected template (so a caller can skip/flag it rather than
+    silently mis-seeding)."""
+    m = LINK_RE.search(url)
+    if not m:
+        return None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def http_get(url, warc=None, timeout=30, log=print, max_retries=4):
+    headers = {"User-Agent": UA}
+    tries = 0
+    while True:
+        tries += 1
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = resp.status
+                resp_headers = dict(resp.getheaders())
+                body = resp.read()
+                break
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            resp_headers = dict(exc.headers or {})
+            body = exc.read()
+            break
+        except (OSError, TimeoutError) as exc:
+            if tries >= max_retries:
+                raise
+            log("  retrying %s after %r (%d/%d)" % (url, exc, tries, max_retries))
+            time.sleep(min(2 ** tries, 30))
+
+    if warc is not None:
+        status_line = "HTTP/1.1 %d %s" % (status, "OK" if status == 200 else "")
+        head_lines = [status_line] + ["%s: %s" % (k, v) for k, v in
+                                      resp_headers.items()]
+        http_head = ("\r\n".join(head_lines) + "\r\n\r\n").encode("utf-8", "replace")
+        ctype = resp_headers.get("Content-Type") or \
+            resp_headers.get("content-type") or "application/octet-stream"
+        warc.write_record("response", url, body, ctype, http_head=http_head,
+                          request_line="GET %s HTTP/1.1" % url,
+                          request_headers=list(headers.items()))
+    return status, resp_headers, body
+
+
+def archive_document(protocolo, sequencia, versao, warc=None, delay=0.0,
+                     log=print):
+    """Archive one IPE document, identified by the three numeric fields
+    CVM's own open dataset provides in its `Link_Download` column.
+
+    Returns a dict with `status` one of:
+      archived    -- a real, non-empty file was fetched (any content type
+                     -- most are PDF, but CVM's own dataset also lists
+                     some other formats for this document category)
+      not_found   -- CVM returned an error/empty response for this
+                     protocolo/sequencia/versao combination
+      failed      -- a transient issue (non-200, non-404-like status)
+    """
+    url = DOWNLOAD_URL_FMT % (protocolo, sequencia, versao)
+    status, headers, body = http_get(url, warc=warc, log=log)
+    time.sleep(delay)
+
+    if status == 200 and body:
+        ctype = headers.get("Content-Type") or headers.get("content-type") or ""
+        disposition = headers.get("Content-disposition") or \
+            headers.get("Content-Disposition") or ""
+        return {"protocolo": protocolo, "sequencia": sequencia, "versao": versao,
+                "status": "archived", "bytes": len(body), "content_type": ctype,
+                "filename": _filename_from_disposition(disposition), "url": url}
+    if status == 404 or (status == 200 and not body):
+        # A real "this protocolo/sequencia/versao doesn't exist" signal --
+        # 404 from the endpoint itself, or a 200 with an empty body (seen
+        # for a handful of combinations during manual testing, behaving
+        # like a soft not-found rather than a real error).
+        return {"protocolo": protocolo, "sequencia": sequencia, "versao": versao,
+                "status": "not_found", "http_status": status}
+    # Anything else (500, 503, ...) is treated as transient/failed, not a
+    # confirmed absence -- a real CVM server hiccup must not be recorded
+    # the same as "this document doesn't exist", since the latter would
+    # wrongly stop a retry that could otherwise succeed.
+    return {"protocolo": protocolo, "sequencia": sequencia, "versao": versao,
+            "status": "failed", "http_status": status}
+
+
+def _filename_from_disposition(disposition):
+    m = re.search(r'filename=([^;]+)', disposition or "")
+    return m.group(1).strip().strip('"') if m else None
