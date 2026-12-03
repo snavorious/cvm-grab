@@ -67,10 +67,18 @@ retryable failures as "this document doesn't exist" -- fixed by only
 treating 404 (or a 200 with an empty body) as `not_found`, everything
 else as `failed` and eligible for retry.
 
-**Not yet done**: a full `run-warrior3` dress rehearsal against a mock
-tracker + real rsync daemon. The core archiving logic is live-verified as
-described above; the seesaw/tracker/rsync plumbing is exercised only by
-the stubbed-seesaw `tests/test_pipeline.py`.
+**`run-warrior3`-equivalent validation: done.** The actual, unmodified
+`run-pipeline3` (seesaw-kit 0.10.3) was run against this project, live,
+end to end, against the real live site -- only the tracker (a local mock
+HTTP server) and the upload target (a local `rsync --daemon`) were
+mocked. One real item (`doc:1473614:998320:1`, the same real filing used
+above) went through the complete pipeline: fetched the real 6.4MB PDF
+from the live site, archived correctly, produced a real 5,283,754-byte
+WARC (confirmed readable via `warcio`'s own `ArchiveIterator` afterward:
+3 records, warcinfo + response + request), uploaded it via a real rsync
+transfer under the correct `<prefix>-<hash>-<timestamp>.<project>.
+<dict_id>.warc.gz` naming convention, and got a real tracker `done`
+confirmation.
 
 ## 3. A genuine nuance worth stating plainly
 
