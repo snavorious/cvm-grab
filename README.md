@@ -37,7 +37,7 @@ published anyway: CVM's own Portal de Dados Abertos
 (`dados.cvm.gov.br`) ships a complete yearly CSV dataset of every
 disclosure, and each row's `Link_Download` column is this exact URL
 template with real numbers already filled in. See the companion
-[`cvm-items`](https://github.com/kanuvutiq/cvm-items) seeder, which parses
+[`cvm-items`](https://github.com/snavorious/cvm-items) seeder, which parses
 that dataset directly -- nothing here is reverse-engineered or guessed,
 every number this project ever requests came from CVM's own published
 data.

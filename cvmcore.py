@@ -64,8 +64,20 @@ def parse_link_download(url):
 
 
 def http_get(url, warc=None, timeout=30, log=print, max_retries=4):
-    headers = {"User-Agent": UA}
+    import urllib.parse
+    headers = {"User-Agent": UA, "Accept-Encoding": "identity"}
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    request_line = "GET %s HTTP/1.1" % path
+    request_headers = (
+        [("Host", parsed.netloc)]
+        + list(headers.items())
+        + [("Connection", "close")]
+    )
     tries = 0
+    ip = None
     while True:
         tries += 1
         req = urllib.request.Request(url, headers=headers)
@@ -74,17 +86,30 @@ def http_get(url, warc=None, timeout=30, log=print, max_retries=4):
                 status = resp.status
                 resp_headers = dict(resp.getheaders())
                 body = resp.read()
-                break
+                try:
+                    ip = resp.fp.raw._sock.getpeername()[0]
+                except Exception:
+                    ip = None
         except urllib.error.HTTPError as exc:
             status = exc.code
             resp_headers = dict(exc.headers or {})
             body = exc.read()
-            break
         except (OSError, TimeoutError) as exc:
             if tries >= max_retries:
                 raise
             log("  retrying %s after %r (%d/%d)" % (url, exc, tries, max_retries))
             time.sleep(min(2 ** tries, 30))
+            continue
+
+        if (status == 429 or status >= 500) and tries < max_retries:
+            wait = min(2 ** tries, 30)
+            ra = resp_headers.get("Retry-After") or resp_headers.get("retry-after")
+            if ra and str(ra).isdigit():
+                wait = min(int(ra), 60)
+            log("  retrying %s after HTTP %d (%d/%d)" % (url, status, tries, max_retries))
+            time.sleep(wait)
+            continue
+        break
 
     if warc is not None:
         status_line = "HTTP/1.1 %d %s" % (status, "OK" if status == 200 else "")
@@ -94,8 +119,8 @@ def http_get(url, warc=None, timeout=30, log=print, max_retries=4):
         ctype = resp_headers.get("Content-Type") or \
             resp_headers.get("content-type") or "application/octet-stream"
         warc.write_record("response", url, body, ctype, http_head=http_head,
-                          request_line="GET %s HTTP/1.1" % url,
-                          request_headers=list(headers.items()))
+                          ip=ip, request_line=request_line,
+                          request_headers=request_headers)
     return status, resp_headers, body
 
 
