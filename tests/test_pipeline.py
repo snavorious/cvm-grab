@@ -183,12 +183,12 @@ def test_archive_item_mixed_results():
     real = cvmcore.archive_document
 
     def fake_archive_document(protocolo, sequencia, versao, warc=None,
-                              delay=0.0, log=print):
+                              delay=0.0, log=print, outlinks_path=None):
         if protocolo == "100":
             return {"protocolo": protocolo, "sequencia": sequencia,
                     "versao": versao, "status": "archived", "bytes": 5000,
                     "content_type": "application/pdf", "filename": "x.pdf",
-                    "url": "https://example/x"}
+                    "url": "https://example/x", "outlinks": []}
         if protocolo == "101":
             return {"protocolo": protocolo, "sequencia": sequencia,
                     "versao": versao, "status": "not_found", "http_status": 404}
@@ -214,7 +214,7 @@ def test_archive_item_mixed_results():
 def test_archive_item_not_found_is_bad():
     tmp = tempfile.mkdtemp()
     real = cvmcore.archive_document
-    cvmcore.archive_document = lambda protocolo, sequencia, versao, warc=None, delay=0.0, log=print: {
+    cvmcore.archive_document = lambda protocolo, sequencia, versao, warc=None, delay=0.0, log=print, outlinks_path=None: {
         "protocolo": protocolo, "sequencia": sequencia, "versao": versao,
         "status": "not_found", "http_status": 404}
     try:
@@ -231,6 +231,51 @@ def test_archive_item_not_found_is_bad():
         shutil.rmtree(tmp)
     print("test_pipeline: a not-found document counts as bad; "
           "all-sub-items-bad raises so the tracker requeues")
+
+
+def test_archive_item_submits_backfeed_when_key_configured():
+    """Off by default (URLS_BACKFEED_KEY unset, as shipped): no call at
+    all. When an operator configures a real key, outlinks written to the
+    sidecar file across the whole batch are submitted in one call."""
+    tmp = tempfile.mkdtemp()
+    real = cvmcore.archive_document
+    real_submit = P.submit_backfeed
+    calls = []
+
+    def fake_archive_document(protocolo, sequencia, versao, warc=None,
+                              delay=0.0, log=print, outlinks_path=None):
+        if outlinks_path:
+            with open(outlinks_path, "a") as fh:
+                fh.write("https://ri.example.com.br/\nhttps://shared.example/x\n")
+        return {"protocolo": protocolo, "sequencia": sequencia,
+                "versao": versao, "status": "archived", "bytes": 1000,
+                "content_type": "application/pdf", "filename": "x.pdf",
+                "url": "https://example/x",
+                "outlinks": ["https://ri.example.com.br/", "https://shared.example/x"]}
+
+    cvmcore.archive_document = fake_archive_document
+    P.submit_backfeed = lambda items, key, log=print: calls.append((list(items), key))
+    try:
+        item = _fake_item(tmp, name="doc:1:1:1")
+        P.URLS_BACKFEED_KEY = None
+        P.run_archive_item(item)
+        assert calls == []   # unset by default -> never called
+
+        item2 = _fake_item(tmp, name="doc:2:2:1")
+        P.URLS_BACKFEED_KEY = "urls-testkey123"
+        P.run_archive_item(item2)
+        assert len(calls) == 1
+        items, key = calls[0]
+        assert key == "urls-testkey123"
+        assert sorted(items) == sorted(
+            ["https://ri.example.com.br/", "https://shared.example/x"])
+    finally:
+        cvmcore.archive_document = real
+        P.submit_backfeed = real_submit
+        P.URLS_BACKFEED_KEY = None
+        shutil.rmtree(tmp)
+    print("test_pipeline: ArchiveItem submits batch outlinks to "
+          "the backfeed only when an operator has configured a real key")
 
 
 def test_setbadurls():
@@ -330,6 +375,7 @@ def main():
     test_prepare_dirs()
     test_archive_item_mixed_results()
     test_archive_item_not_found_is_bad()
+    test_archive_item_submits_backfeed_when_key_configured()
     test_setbadurls()
     test_movefiles()
     test_pipeline_shape()

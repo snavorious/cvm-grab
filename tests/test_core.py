@@ -49,6 +49,50 @@ def test_archive_document_success(monkeypatch):
     assert result["content_type"] == "application/pdf"
     assert result["filename"] == "001023000101011.pdf"
     assert "numProtocolo=1473614" in result["url"]
+    assert result["outlinks"] == []
+
+
+def test_archive_document_writes_outlinks_sidecar(monkeypatch, tmp_path):
+    # A real shape: a PDF with two genuine /URI link annotations, matching
+    # what live sampling of CVM's own open dataset found (see
+    # cvmcore.PDF_URI_RE's own comment) -- an investor-relations site and
+    # CVM's own web portal, both real.
+    body = (b"%PDF-1.7\n1 0 obj<</Annots[2 0 R]>>endobj\n"
+           b"2 0 obj<</Subtype/Link/A<</URI(https://ri.cobasi.com.br/)>>>>endobj\n"
+           b"3 0 obj<</Subtype/Link/A<</URI(https://cvmweb.cvm.gov.br/)>>>>endobj\n")
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResp(body, headers={"Content-Type": "application/pdf"})
+
+    monkeypatch.setattr(C.urllib.request, "urlopen", fake_urlopen)
+    outlinks_path = str(tmp_path / "outlinks.txt")
+    result = C.archive_document("1", "2", "3", delay=0,
+                                outlinks_path=outlinks_path)
+    assert result["outlinks"] == [
+        "https://cvmweb.cvm.gov.br/", "https://ri.cobasi.com.br/"]
+    written = open(outlinks_path).read().splitlines()
+    assert sorted(written) == result["outlinks"]
+
+
+def test_extract_outlinks_pdf_uri_annotations():
+    """Real shape confirmed by live-sampling CVM's own open dataset (see
+    cvmcore.PDF_URI_RE): most real filings have zero /URI annotations at
+    all (their content lives in compressed streams this can't and doesn't
+    try to read), but when a link annotation exists it is reliably a plain,
+    uncompressed dictionary entry. mailto: and other non-web schemes are not
+    a web outlink and must not be extracted; a PDF string literal's own
+    backslash-escaped parenthesis must not truncate a real URL early."""
+    body = (b"/URI (https://ri.cobasi.com.br/)\n"
+           b"/URI(https://cvmweb.cvm.gov.br/)\n"
+           b"/URI (mailto:ri@example.com.br)\n"
+           b"/URI (https://example.com/path\\(escaped\\)/page)\n")
+    assert C.extract_outlinks(body) == [
+        "https://cvmweb.cvm.gov.br/",
+        "https://example.com/path(escaped)/page",
+        "https://ri.cobasi.com.br/",
+    ]
+    assert C.extract_outlinks(b"") == []
+    assert C.extract_outlinks(b"%PDF-1.7 no links here at all") == []
 
 
 def test_archive_document_not_found_on_404(monkeypatch):

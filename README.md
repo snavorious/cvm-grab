@@ -59,6 +59,17 @@ fields `cvm-items` extracts from each dataset row's `Link_Download` URL.
 | `not_found` | HTTP 404, or a 200 with an empty body |
 | `failed` | any other non-200 status (5xx, ...) -- transient, not a confirmed absence, so the tracker retries rather than recording it as permanently gone |
 
+Real hyperlinks embedded in a filing's own PDF `/URI` link annotations
+(`cvmcore.extract_outlinks()` -- most filings have none, since most of a
+PDF's content lives in compressed streams this doesn't try to read, but a
+link annotation itself is reliably left as a plain, uncompressed dictionary
+entry even then; confirmed live against CVM's own open dataset, finding a
+real investor-relations link this way) are collected across the whole batch
+and, for an operator who configures `CVM_URLS_BACKFEED_KEY`, submitted to
+ArchiveTeam's separate URLs project -- off by default, since that key is a
+credential only ArchiveTeam issues once a project is registered, which this
+project isn't (see SUBMISSION.md).
+
 ## Deployment
 
 `cvmcore.py` and `warcutil.py` live at the repo root alongside

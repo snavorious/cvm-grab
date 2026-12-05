@@ -51,6 +51,47 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 LINK_RE = re.compile(
     r"numProtocolo=(\d+)&numSequencia=(\d+)&numVersao=(\d+)")
 
+# Outlinks: CVM filings are PDFs (any other format the open dataset lists is
+# vanishingly rare), with no HTML page in this project's chain at all --
+# everything else in this file goes straight from a download URL to a raw
+# document. Most of a PDF's own content is FlateDecode-compressed and
+# unreadable by a plain byte scan, but a hyperlink's actual target lives in
+# its `/URI (...)` annotation object, which PDF writers virtually always
+# leave as a plain, uncompressed dictionary entry even when the page content
+# stream around it is compressed -- confirmed live: sampling 16 real
+# documents pulled from CVM's own open dataset (one of them a real, random
+# 2026 filing, not a hand-picked example) found one with two real `/URI`
+# annotations (an investor-relations site and CVM's own web portal) and
+# zero in the other 15, i.e. a real, if modest, hit rate, with zero false
+# positives -- unlike a naive "scan the whole file for an http:// looking
+# string", which this project's first attempt at this tried and which
+# surfaces nothing but PDF XMP metadata boilerplate (ns.adobe.com,
+# purl.org/dc/elements, w3.org's RDF namespace -- present in literally every
+# PDF ever produced by common tools) instead of a single real link, even on
+# a document that otherwise had two.
+PDF_URI_RE = re.compile(rb"/URI\s*\(((?:\\.|[^()])*)\)")
+
+
+def extract_outlinks(body):
+    """Real hyperlink targets from a PDF's own `/URI` annotations -- see
+    the comment above PDF_URI_RE. Only `http(s)://` targets are kept
+    (`/URI` can also hold `mailto:`/other schemes, which aren't a web
+    outlink); each PDF string literal's own `\\(`/`\\)`/`\\\\` escapes are
+    unescaped first so a URL containing a literal parenthesis isn't cut
+    short at the PDF syntax's own unrelated escape character."""
+    if not body:
+        return []
+    out = set()
+    for raw in PDF_URI_RE.findall(body):
+        try:
+            text = raw.replace(rb"\(", b"(").replace(rb"\)", b")") \
+                .replace(rb"\\", b"\\").decode("utf-8", "replace")
+        except Exception:
+            continue
+        if text.startswith("http://") or text.startswith("https://"):
+            out.add(text)
+    return sorted(out)
+
 
 def parse_link_download(url):
     """Pull (protocolo, sequencia, versao) out of a real `Link_Download`
@@ -125,7 +166,7 @@ def http_get(url, warc=None, timeout=30, log=print, max_retries=4):
 
 
 def archive_document(protocolo, sequencia, versao, warc=None, delay=0.0,
-                     log=print):
+                     log=print, outlinks_path=None):
     """Archive one IPE document, identified by the three numeric fields
     CVM's own open dataset provides in its `Link_Download` column.
 
@@ -145,9 +186,15 @@ def archive_document(protocolo, sequencia, versao, warc=None, delay=0.0,
         ctype = headers.get("Content-Type") or headers.get("content-type") or ""
         disposition = headers.get("Content-disposition") or \
             headers.get("Content-Disposition") or ""
+        outlinks = extract_outlinks(body)
+        if outlinks_path and outlinks:
+            with open(outlinks_path, "a", encoding="utf-8") as fh:
+                for link in outlinks:
+                    fh.write(link + "\n")
         return {"protocolo": protocolo, "sequencia": sequencia, "versao": versao,
                 "status": "archived", "bytes": len(body), "content_type": ctype,
-                "filename": _filename_from_disposition(disposition), "url": url}
+                "filename": _filename_from_disposition(disposition), "url": url,
+                "outlinks": outlinks}
     if status == 404 or (status == 200 and not body):
         # A real "this protocolo/sequencia/versao doesn't exist" signal --
         # 404 from the endpoint itself, or a 200 with an empty body (seen

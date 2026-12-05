@@ -76,7 +76,8 @@ except NameError:
 sys.path.insert(0, HERE)   # cvmcore.py/warcutil.py live right here, repo root
 import cvmcore                                              # noqa: E402
 import warcutil
-from warcutil import WarcWriter, SOFTWARE, fetch_zstd_dict_meta  # noqa: E402
+from warcutil import WarcWriter, SOFTWARE, fetch_zstd_dict_meta, \
+    submit_backfeed                                        # noqa: E402
 
 ###########################################################################
 VERSION = "20261203.01"
@@ -87,6 +88,14 @@ TRACKER_HOST = "legacy-api.arpa.li"
 MULTI_ITEM_SIZE = 30
 
 DELAY = float(os.environ.get("CVM_DELAY", "0.5"))
+
+# Feeding this grab's discovered outlinks into the separate, real
+# ArchiveTeam URLs project (tracker `urls`) -- see warcutil.submit_backfeed's
+# docstring for the real *-grab projects this is confirmed against. `key` is
+# a project-and-queue-specific credential ArchiveTeam issues once a project
+# is actually registered; this project has none, so this stays unset (and
+# the whole feature off) until one is issued -- see README/SUBMISSION.md.
+URLS_BACKFEED_KEY = os.environ.get("CVM_URLS_BACKFEED_KEY") or None
 
 class ZstdDict(object):
     """Cached dictionary fetcher (30-minute TTL, matching ArchiveTeam/deviantart-grab).
@@ -255,12 +264,14 @@ def run_archive_item(item, log=print):
                       })
     started = time.time()
     done, bad = [], []
+    outlinks_path = "%(item_dir)s/%(warc_file_base)s_outlinks.txt" % item
     try:
         for sub in item["subitems"]:
             try:
                 rec = cvmcore.archive_document(
                     sub["protocolo"], sub["sequencia"], sub["versao"],
-                    warc=warc, delay=DELAY, log=log)
+                    warc=warc, delay=DELAY, log=log,
+                    outlinks_path=outlinks_path)
             except Exception as exc:
                 bad.append((sub["name"], "%s: %s" % (type(exc).__name__, exc)))
                 log("  sub-item failed %s: %s" % (sub["name"], exc))
@@ -299,7 +310,14 @@ def run_archive_item(item, log=print):
     item["bad_items"] = [b[0] for b in bad]
     item["bad_item_reasons"] = dict(bad)
 
-    with open("%(item_dir)s/%(warc_file_base)s_data.txt" % item, "w",
+    if URLS_BACKFEED_KEY and os.path.exists(outlinks_path):
+        with open(outlinks_path, encoding="utf-8") as fh:
+            all_outlinks = sorted({line.strip() for line in fh if line.strip()})
+        if all_outlinks:
+            submit_backfeed(all_outlinks, URLS_BACKFEED_KEY, log=log)
+
+    with open(item.get("data_txt_path") or
+              ("%(item_dir)s/%(warc_file_base)s_data.txt" % item), "w",
               encoding="utf-8") as fh:
         fh.write(json.dumps({
             "item": item["item_name"][:200],
